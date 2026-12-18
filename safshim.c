@@ -1,37 +1,53 @@
 /*
- * Android scoped-storage shim (spike).
+ * Android scoped-storage shim.
  *
- * Without MANAGE_EXTERNAL_STORAGE, Android 11+ denies path access to user files,
- * including reopening "/proc/self/fd/N". It does allow I/O on file descriptors
- * handed out by the Storage Access Framework. This shim lets path-based code
- * (crengine, MuPDF, lfs, ...) work unchanged:
+ * Without MANAGE_EXTERNAL_STORAGE, Android 11+ denies path access to user files (even reopening
+ * "/proc/self/fd/N"), but allows I/O on descriptors handed out by the Storage Access Framework.
+ * libkoreader-monolibtic is linked with -Wl,--wrap=open,... so path-based code (crengine, MuPDF,
+ * lfs, ...) can use two kinds of virtual paths:
  *
- *   ko_saf_register(fd, "book.epub")  ->  "/saf/<fd>/book.epub"
+ *   /saf/.fd/<fd>/<name>      a single document picked with ACTION_OPEN_DOCUMENT; served from
+ *                             a dup() of the registered fd (ko_saf_register).
+ *   /saf/<Folder>/<rel/path>  inside a persisted ACTION_OPEN_DOCUMENT_TREE grant ("library
+ *                             folder"); stat/list/open are delegated to the Java activity over
+ *                             JNI (safStat/safList/safOpen). Every open gets its own fd.
  *
- * The monolibtic library is linked with -Wl,--wrap=open,... so every open/fopen/stat
- * of a "/saf/" path inside it is served from a dup() of the registered fd.
- * Everything else goes to the real libc functions.
- *
- * Read-only. Note that dup()ed descriptors share one file offset, so the shim
- * rewinds on every open. That is fine for one reader at a time.
+ * Read-only. Everything else goes to the real libc functions.
  */
 
 #ifdef __ANDROID__
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <jni.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <android/log.h>
 
-#define SAF_PREFIX "/saf/"
-#define SAF_PREFIX_LEN 5
-#define SAF_SLOTS 64
 #define LOG(...) __android_log_print(ANDROID_LOG_INFO, "KOSafShim", __VA_ARGS__)
+
+#define FD_PREFIX "/saf/.fd/"
+#define FD_PREFIX_LEN 9
+#define SAF_SLOTS 64
+
+enum { P_NONE, P_FD, P_TREE };
+
+static int classify(const char *path) {
+    if (path == NULL || strncmp(path, "/saf", 4) != 0 || (path[4] != '\0' && path[4] != '/'))
+        return P_NONE;
+    if (strncmp(path, FD_PREFIX, FD_PREFIX_LEN) == 0)
+        return P_FD;
+    return P_TREE;
+}
+
+/* ------------------------------------------------------------------------------------------ */
+/* Single picked documents: /saf/.fd/<fd>/<name>                                              */
 
 static struct {
     int used;
@@ -40,10 +56,8 @@ static struct {
 } slots[SAF_SLOTS];
 static pthread_mutex_t slots_lock = PTHREAD_MUTEX_INITIALIZER;
 
-/* -2: not a virtual path; -1: virtual but unknown; >= 0: registered fd */
-static int saf_lookup(const char *path) {
-    if (path == NULL || strncmp(path, SAF_PREFIX, SAF_PREFIX_LEN) != 0)
-        return -2;
+/* registered fd for a /saf/.fd/ file path, else -1 */
+static int fd_lookup(const char *path) {
     int fd = -1;
     pthread_mutex_lock(&slots_lock);
     for (int i = 0; i < SAF_SLOTS; i++) {
@@ -54,6 +68,26 @@ static int saf_lookup(const char *path) {
     }
     pthread_mutex_unlock(&slots_lock);
     return fd;
+}
+
+/* "/saf/.fd/<fd>" or "/saf/.fd/<fd>/" -> registered fd (and its basename), else -1 */
+static int fd_dir_lookup(const char *path, char *name, size_t len) {
+    char *end;
+    long n = strtol(path + FD_PREFIX_LEN, &end, 10);
+    if (end == path + FD_PREFIX_LEN || !(end[0] == '\0' || (end[0] == '/' && end[1] == '\0')))
+        return -1;
+    int found = -1;
+    pthread_mutex_lock(&slots_lock);
+    for (int i = 0; i < SAF_SLOTS; i++) {
+        if (slots[i].used && slots[i].fd == (int) n) {
+            const char *slash = strrchr(slots[i].path, '/');
+            snprintf(name, len, "%s", slash ? slash + 1 : slots[i].path);
+            found = slots[i].fd;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&slots_lock);
+    return found;
 }
 
 __attribute__((visibility("default")))
@@ -71,7 +105,7 @@ const char *ko_saf_register(int fd, const char *name) {
         if (!slots[i].used || slots[i].fd == fd) {
             slots[i].used = 1;
             slots[i].fd = fd;
-            snprintf(slots[i].path, sizeof(slots[i].path), SAF_PREFIX "%d/%s", fd, clean);
+            snprintf(slots[i].path, sizeof(slots[i].path), FD_PREFIX "%d/%s", fd, clean);
             ret = slots[i].path;
             break;
         }
@@ -81,28 +115,187 @@ const char *ko_saf_register(int fd, const char *name) {
     return ret;
 }
 
-static int saf_dup(int fd) {
+static int fd_dup(int fd) {
     int nfd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
     if (nfd >= 0)
         lseek(nfd, 0, SEEK_SET);
     return nfd;
 }
 
-static int saf_dir_lookup(const char *path, char *name, size_t len);
-static int saf_is_dir(const char *path) {
-    char name[256];
-    return saf_dir_lookup(path, name, sizeof(name)) >= 0;
+/* ------------------------------------------------------------------------------------------ */
+/* Library folders: JNI bridge to MainActivity.safStat/safList/safOpen                        */
+
+static JavaVM *g_vm;
+static jobject g_activity;
+static jmethodID m_stat, m_list, m_open;
+static pid_t g_pid;
+
+static JNIEnv *jni_env(int *attached) {
+    JNIEnv *env = NULL;
+    *attached = 0;
+    if (g_vm == NULL)
+        return NULL;
+    jint st = (*g_vm)->GetEnv(g_vm, (void **) &env, JNI_VERSION_1_6);
+    if (st == JNI_EDETACHED) {
+        if ((*g_vm)->AttachCurrentThread(g_vm, &env, NULL) != JNI_OK)
+            return NULL;
+        *attached = 1;
+    } else if (st != JNI_OK) {
+        return NULL;
+    }
+    return env;
 }
 
-static int saf_open(const char *path, int fd, int flags) {
-    if (fd == -1) { errno = ENOENT; return -1; }
+static void jni_done(int attached) {
+    if (attached)
+        (*g_vm)->DetachCurrentThread(g_vm);
+}
+
+/* Library folders only work in the main process: forked children (e.g. cover extraction
+ * subprocesses) must not touch the JVM. */
+static int tree_ready(void) {
+    if (g_vm == NULL || g_activity == NULL) { errno = ENOENT; return 0; }
+    if (getpid() != g_pid) { errno = EACCES; return 0; }
+    return 1;
+}
+
+__attribute__((visibility("default")))
+int ko_saf_init(void *vm, void *activity) {
+    g_vm = (JavaVM *) vm;
+    g_pid = getpid();
+    int attached;
+    JNIEnv *env = jni_env(&attached);
+    if (env == NULL) { g_vm = NULL; return -1; }
+    g_activity = (*env)->NewGlobalRef(env, (jobject) activity);
+    jclass c = (*env)->GetObjectClass(env, g_activity);
+    m_stat = (*env)->GetMethodID(env, c, "safStat", "(Ljava/lang/String;)Ljava/lang/String;");
+    m_list = (*env)->GetMethodID(env, c, "safList", "(Ljava/lang/String;)Ljava/lang/String;");
+    m_open = (*env)->GetMethodID(env, c, "safOpen", "(Ljava/lang/String;)I");
+    (*env)->DeleteLocalRef(env, c);
+    int ok = m_stat && m_list && m_open && !(*env)->ExceptionCheck(env);
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    if (!ok) { g_activity = NULL; }
+    jni_done(attached);
+    LOG("init: %s", ok ? "ok" : "FAILED (methods not found)");
+    return ok ? 0 : -1;
+}
+
+/* Returns a malloc()ed copy of the Java string result, or NULL. */
+static char *j_str(jmethodID m, const char *path) {
+    int attached;
+    JNIEnv *env = jni_env(&attached);
+    if (env == NULL) return NULL;
+    char *ret = NULL;
+    jstring jp = (*env)->NewStringUTF(env, path);
+    if (jp != NULL) {
+        jstring r = (jstring) (*env)->CallObjectMethod(env, g_activity, m, jp);
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+            r = NULL;
+        }
+        if (r != NULL) {
+            const char *s = (*env)->GetStringUTFChars(env, r, NULL);
+            if (s) {
+                ret = strdup(s);
+                (*env)->ReleaseStringUTFChars(env, r, s);
+            }
+            (*env)->DeleteLocalRef(env, r);
+        }
+        (*env)->DeleteLocalRef(env, jp);
+    }
+    jni_done(attached);
+    return ret;
+}
+
+static int j_int(jmethodID m, const char *path) {
+    int attached;
+    JNIEnv *env = jni_env(&attached);
+    if (env == NULL) return -1;
+    int ret = -1;
+    jstring jp = (*env)->NewStringUTF(env, path);
+    if (jp != NULL) {
+        ret = (*env)->CallIntMethod(env, g_activity, m, jp);
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+            ret = -1;
+        }
+        (*env)->DeleteLocalRef(env, jp);
+    }
+    jni_done(attached);
+    return ret;
+}
+
+/* safStat result "d|size|mtime" or "f|size|mtime" -> struct stat */
+static int tree_stat(const char *path, struct stat *st) {
+    if (!tree_ready()) return -1;
+    char *s = j_str(m_stat, path);
+    if (s == NULL) { errno = ENOENT; return -1; }
+    char type = s[0];
+    long long size = 0, mtime = 0;
+    sscanf(s + 1, "|%lld|%lld", &size, &mtime);
+    free(s);
+    memset(st, 0, sizeof(*st));
+    st->st_mode = (type == 'd') ? (S_IFDIR | 0555) : (S_IFREG | 0444);
+    st->st_nlink = 1;
+    st->st_size = size;
+    st->st_blksize = 4096;
+    st->st_blocks = (size + 511) / 512;
+    st->st_mtime = st->st_atime = st->st_ctime = (time_t) mtime;
+    return 0;
+}
+
+static int tree_open(const char *path, int flags) {
+    if (!tree_ready()) return -1;
     if ((flags & O_ACCMODE) != O_RDONLY || (flags & (O_CREAT | O_TRUNC))) {
         errno = EACCES;
         return -1;
     }
-    int nfd = saf_dup(fd);
-    LOG("open %s -> %d", path, nfd);
-    return nfd;
+    int fd = j_int(m_open, path);
+    if (fd < 0) { errno = ENOENT; return -1; }
+    if (flags & O_CLOEXEC)
+        fcntl(fd, F_SETFD, FD_CLOEXEC);
+    return fd;
+}
+
+/* ------------------------------------------------------------------------------------------ */
+/* Dispatch                                                                                   */
+
+static int saf_stat(const char *path, struct stat *st) {
+    if (classify(path) == P_FD) {
+        int fd = fd_lookup(path);
+        if (fd >= 0)
+            return fstat(fd, st);
+        char name[256];
+        if (fd_dir_lookup(path, name, sizeof(name)) >= 0) {
+            memset(st, 0, sizeof(*st));
+            st->st_mode = S_IFDIR | 0555;
+            st->st_nlink = 1;
+            return 0;
+        }
+        errno = ENOENT;
+        return -1;
+    }
+    return tree_stat(path, st);
+}
+
+static int saf_open(const char *path, int flags) {
+    if (classify(path) == P_FD) {
+        int fd = fd_lookup(path);
+        if (fd < 0) { errno = ENOENT; return -1; }
+        if ((flags & O_ACCMODE) != O_RDONLY || (flags & (O_CREAT | O_TRUNC))) {
+            errno = EACCES;
+            return -1;
+        }
+        return fd_dup(fd);
+    }
+    return tree_open(path, flags);
+}
+
+/* Exported for the Lua io.open() override (Lua's io library lives in libluajit, unwrapped). */
+__attribute__((visibility("default")))
+int ko_saf_open(const char *path) {
+    if (classify(path) == P_NONE) { errno = EINVAL; return -1; }
+    return saf_open(path, O_RDONLY | O_CLOEXEC);
 }
 
 int __real_open(const char *path, int flags, ...);
@@ -114,10 +307,9 @@ int __wrap_open(const char *path, int flags, ...) {
         mode = (mode_t) va_arg(ap, int);
         va_end(ap);
     }
-    int fd = saf_lookup(path);
-    if (fd == -2)
+    if (classify(path) == P_NONE)
         return __real_open(path, flags, mode);
-    return saf_open(path, fd, flags);
+    return saf_open(path, flags);
 }
 
 int __real_open64(const char *path, int flags, ...);
@@ -129,110 +321,101 @@ int __wrap_open64(const char *path, int flags, ...) {
         mode = (mode_t) va_arg(ap, int);
         va_end(ap);
     }
-    int fd = saf_lookup(path);
-    if (fd == -2)
+    if (classify(path) == P_NONE)
         return __real_open64(path, flags, mode);
-    return saf_open(path, fd, flags);
+    return saf_open(path, flags);
 }
 
 FILE *__real_fopen(const char *path, const char *mode);
 FILE *__wrap_fopen(const char *path, const char *mode) {
-    int fd = saf_lookup(path);
-    if (fd == -2)
+    if (classify(path) == P_NONE)
         return __real_fopen(path, mode);
-    if (fd == -1) { errno = ENOENT; return NULL; }
     if (strpbrk(mode, "wa+") != NULL) { errno = EACCES; return NULL; }
-    int nfd = saf_dup(fd);
-    if (nfd < 0)
+    int fd = saf_open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
         return NULL;
-    FILE *f = fdopen(nfd, "rb");
+    FILE *f = fdopen(fd, "rb");
     if (f == NULL)
-        close(nfd);
-    LOG("fopen %s -> %p", path, (void *) f);
+        close(fd);
     return f;
 }
 
-#define SAF_STAT_WRAPPER(NAME, STRUCT, FSTAT)                         \
+#define SAF_STAT_WRAPPER(NAME, STRUCT)                                \
     int __real_##NAME(const char *path, struct STRUCT *st);           \
     int __wrap_##NAME(const char *path, struct STRUCT *st) {          \
-        int fd = saf_lookup(path);                                    \
-        if (fd == -2)                                                 \
+        if (classify(path) == P_NONE)                                 \
             return __real_##NAME(path, st);                           \
-        if (fd == -1) {                                               \
-            if (saf_is_dir(path)) {                                   \
-                memset(st, 0, sizeof(*st));                           \
-                st->st_mode = S_IFDIR | 0555;                         \
-                return 0;                                             \
-            }                                                         \
-            errno = ENOENT;                                           \
-            return -1;                                                \
-        }                                                             \
-        return FSTAT(fd, st);                                         \
+        return saf_stat(path, (struct stat *) st);                    \
     }
 
-SAF_STAT_WRAPPER(stat, stat, fstat)
-SAF_STAT_WRAPPER(lstat, stat, fstat)
-SAF_STAT_WRAPPER(stat64, stat64, fstat64)
-SAF_STAT_WRAPPER(lstat64, stat64, fstat64)
+/* bionic LP64: struct stat64 == struct stat */
+SAF_STAT_WRAPPER(stat, stat)
+SAF_STAT_WRAPPER(lstat, stat)
+SAF_STAT_WRAPPER(stat64, stat64)
+SAF_STAT_WRAPPER(lstat64, stat64)
 
 int __real_access(const char *path, int mode);
 int __wrap_access(const char *path, int mode) {
-    int fd = saf_lookup(path);
-    if (fd == -2)
+    if (classify(path) == P_NONE)
         return __real_access(path, mode);
-    if (fd == -1) { errno = ENOENT; return -1; }
+    struct stat st;
+    if (saf_stat(path, &st) != 0) return -1;
     if (mode & W_OK) { errno = EACCES; return -1; }
     return 0;
 }
 
-/*
- * Directory view: crengine opens a document as LVOpenDirectory(dirname) + OpenStream(basename),
- * so "/saf/<fd>" (with or without a trailing slash) lists exactly one entry, the registered name.
- */
-#include <dirent.h>
-#include <stdlib.h>
+/* ------------------------------------------------------------------------------------------ */
+/* Directories                                                                                */
 
 typedef struct {
     unsigned int magic;
-    int done;
+    int n, i;
+    char **names;
+    unsigned char *types;
     struct dirent ent;
 } saf_dir;
 #define SAF_DIR_MAGIC 0x5afd1e00u
 
-/* fd for "/saf/<fd>" or "/saf/<fd>/" if registered, else -1; fills name (basename). */
-static int saf_dir_lookup(const char *path, char *name, size_t len) {
-    if (path == NULL || strncmp(path, SAF_PREFIX, SAF_PREFIX_LEN) != 0)
-        return -1;
-    char *end;
-    long n = strtol(path + SAF_PREFIX_LEN, &end, 10);
-    if (end == path + SAF_PREFIX_LEN || !(end[0] == '\0' || (end[0] == '/' && end[1] == '\0')))
-        return -1;
-    int found = -1;
-    pthread_mutex_lock(&slots_lock);
-    for (int i = 0; i < SAF_SLOTS; i++) {
-        if (slots[i].used && slots[i].fd == (int) n) {
-            const char *slash = strrchr(slots[i].path, '/');
-            snprintf(name, len, "%s", slash ? slash + 1 : slots[i].path);
-            found = slots[i].fd;
-            break;
-        }
-    }
-    pthread_mutex_unlock(&slots_lock);
-    return found;
+static saf_dir *dir_new(int cap) {
+    saf_dir *d = calloc(1, sizeof(*d));
+    if (d == NULL) return NULL;
+    d->magic = SAF_DIR_MAGIC;
+    d->names = calloc(cap > 0 ? cap : 1, sizeof(char *));
+    d->types = calloc(cap > 0 ? cap : 1, 1);
+    return d;
 }
 
 DIR *__real_opendir(const char *path);
 DIR *__wrap_opendir(const char *path) {
-    char name[256];
-    if (path == NULL || strncmp(path, SAF_PREFIX, SAF_PREFIX_LEN) != 0)
+    int kind = classify(path);
+    if (kind == P_NONE)
         return __real_opendir(path);
-    if (saf_dir_lookup(path, name, sizeof(name)) < 0) { errno = ENOENT; return NULL; }
-    saf_dir *d = calloc(1, sizeof(*d));
-    if (d == NULL) return NULL;
-    d->magic = SAF_DIR_MAGIC;
-    d->ent.d_type = DT_REG;
-    snprintf(d->ent.d_name, sizeof(d->ent.d_name), "%s", name);
-    LOG("opendir %s -> [%s]", path, name);
+    if (kind == P_FD) {
+        char name[256];
+        if (fd_dir_lookup(path, name, sizeof(name)) < 0) { errno = ENOENT; return NULL; }
+        saf_dir *d = dir_new(1);
+        if (d == NULL) return NULL;
+        d->names[0] = strdup(name);
+        d->types[0] = DT_REG;
+        d->n = 1;
+        return (DIR *) d;
+    }
+    if (!tree_ready()) return NULL;
+    /* safList result: one "d\tname\n" or "f\tname\n" line per entry */
+    char *s = j_str(m_list, path);
+    if (s == NULL) { errno = ENOENT; return NULL; }
+    int cap = 1;
+    for (char *p = s; *p; p++) if (*p == '\n') cap++;
+    saf_dir *d = dir_new(cap);
+    if (d == NULL) { free(s); return NULL; }
+    char *save = NULL;
+    for (char *line = strtok_r(s, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
+        if (line[0] == '\0' || line[1] != '\t') continue;
+        d->types[d->n] = (line[0] == 'd') ? DT_DIR : DT_REG;
+        d->names[d->n] = strdup(line + 2);
+        d->n++;
+    }
+    free(s);
     return (DIR *) d;
 }
 
@@ -246,8 +429,12 @@ struct dirent *__wrap_readdir(DIR *d) {
     if (!is_saf_dir(d))
         return __real_readdir(d);
     saf_dir *sd = (saf_dir *) d;
-    if (sd->done) return NULL;
-    sd->done = 1;
+    if (sd->i >= sd->n) return NULL;
+    memset(&sd->ent, 0, sizeof(sd->ent));
+    sd->ent.d_ino = (ino_t) (sd->i + 1);
+    sd->ent.d_type = sd->types[sd->i];
+    snprintf(sd->ent.d_name, sizeof(sd->ent.d_name), "%s", sd->names[sd->i]);
+    sd->i++;
     return &sd->ent;
 }
 
@@ -255,8 +442,12 @@ int __real_closedir(DIR *d);
 int __wrap_closedir(DIR *d) {
     if (!is_saf_dir(d))
         return __real_closedir(d);
-    ((saf_dir *) d)->magic = 0;
-    free(d);
+    saf_dir *sd = (saf_dir *) d;
+    for (int i = 0; i < sd->n; i++) free(sd->names[i]);
+    free(sd->names);
+    free(sd->types);
+    sd->magic = 0;
+    free(sd);
     return 0;
 }
 
