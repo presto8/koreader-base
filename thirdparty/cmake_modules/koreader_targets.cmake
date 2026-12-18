@@ -255,6 +255,10 @@ if(MONOLIBTIC)
     if(NOT (APPLE OR EMULATE_READER))
         list(APPEND DEPENDS xz::lzma_static)
     endif()
+    set(MONOLIBTIC_EXTRA_SOURCES)
+    if(ANDROID)
+        list(APPEND MONOLIBTIC_EXTRA_SOURCES safshim.c)
+    endif()
     declare_koreader_target(
         koreader-monolibtic TYPE library
         DEPENDS ${DEPENDS}
@@ -285,10 +289,15 @@ if(MONOLIBTIC)
         xxhash::xxhash
         zlib::z
         zstd::zstd
-        SOURCES monolibtic.cpp
+        SOURCES monolibtic.cpp ${MONOLIBTIC_EXTRA_SOURCES}
     )
 
     function(setup_koreader_monolibtic)
+        if(ANDROID)
+            # Scoped-storage shim: route "/saf/<fd>/name" paths to registered SAF descriptors.
+            target_link_options(koreader-monolibtic PRIVATE
+                -Wl,--wrap=open,--wrap=open64,--wrap=fopen,--wrap=stat,--wrap=lstat,--wrap=stat64,--wrap=lstat64,--wrap=access,--wrap=opendir,--wrap=readdir,--wrap=closedir)
+        endif()
         if(APPLE)
             target_link_options(koreader-monolibtic PRIVATE -Wl,-dead_strip,-dead_strip_dylibs)
         else()
@@ -306,6 +315,9 @@ if(MONOLIBTIC)
         endforeach()
         if(ANDROID AND IS_DIRECTORY "${ANDROID_LAUNCHER_DIR}")
             list(APPEND CDECLS android-luajit-launcher_cdecl)
+        endif()
+        if(ANDROID)
+            list(APPEND CDECLS safshim_cdecl)
         endif()
         if(KINDLE)
             list(APPEND CDECLS openlipclua_cdecl)
