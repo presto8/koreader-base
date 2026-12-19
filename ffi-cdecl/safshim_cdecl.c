@@ -5,3 +5,7 @@ cdecl_func(ko_saf_register)
 cdecl_func(ko_saf_init)
 // int ko_saf_open(const char *path);
 cdecl_func(ko_saf_open)
+// int ko_saf_preopen(const char *path);
+cdecl_func(ko_saf_preopen)
+// void ko_saf_preopen_clear(void);
+cdecl_func(ko_saf_preopen_clear)

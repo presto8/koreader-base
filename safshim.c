@@ -258,6 +258,68 @@ static int tree_open(const char *path, int flags) {
 }
 
 /* ------------------------------------------------------------------------------------------ */
+/* Pre-opened library files: the parent opens fds before fork() so a child (which can't use   */
+/* the JVM) can still stat/open those paths from the inherited descriptors.                   */
+
+#define PRE_SLOTS 256
+static struct {
+    int fd;
+    char *path;
+} pre[PRE_SLOTS];
+static int pre_n;
+
+static int pre_lookup(const char *path) {
+    for (int i = 0; i < pre_n; i++)
+        if (pre[i].path && strcmp(pre[i].path, path) == 0)
+            return pre[i].fd;
+    return -1;
+}
+
+/* length of dir (ignoring one trailing '/') if it is the parent directory of p, else 0 */
+static size_t parent_len(const char *dir, const char *p) {
+    size_t n = strlen(dir);
+    while (n > 1 && dir[n - 1] == '/') n--;
+    if (strncmp(dir, p, n) != 0 || p[n] != '/' || p[n + 1] == '\0' || strchr(p + n + 1, '/'))
+        return 0;
+    return n;
+}
+
+/* child: is dir the parent of some pre-opened file? */
+static int pre_is_parent(const char *dir) {
+    for (int i = 0; i < pre_n; i++)
+        if (pre[i].path && parent_len(dir, pre[i].path))
+            return 1;
+    return 0;
+}
+
+/* Parent: open path through the JVM and remember the fd. Returns fd or -1. */
+static int tree_open(const char *path, int flags);
+__attribute__((visibility("default")))
+int ko_saf_preopen(const char *path) {
+    int fd = pre_lookup(path);
+    if (fd >= 0) return fd;
+    if (pre_n >= PRE_SLOTS) return -1;
+    fd = tree_open(path, O_RDONLY);
+    if (fd < 0) { LOG("preopen failed: %s", path); return -1; }
+    fcntl(fd, F_SETFD, 0);  /* must survive fork() (plain fork, no exec: CLOEXEC wouldn't matter, but be explicit) */
+    pre[pre_n].fd = fd;
+    pre[pre_n].path = strdup(path);
+    pre_n++;
+    return fd;
+}
+
+/* Parent (after fork) or child (when done): close and forget all pre-opened fds. */
+__attribute__((visibility("default")))
+void ko_saf_preopen_clear(void) {
+    for (int i = 0; i < pre_n; i++) {
+        close(pre[i].fd);
+        free(pre[i].path);
+        pre[i].path = NULL;
+    }
+    pre_n = 0;
+}
+
+/* ------------------------------------------------------------------------------------------ */
 /* Dispatch                                                                                   */
 
 static int saf_stat(const char *path, struct stat *st) {
@@ -275,6 +337,15 @@ static int saf_stat(const char *path, struct stat *st) {
         errno = ENOENT;
         return -1;
     }
+    int pfd = pre_lookup(path);
+    if (pfd >= 0 && getpid() != g_pid)
+        return fstat(pfd, st);
+    if (getpid() != g_pid && pre_is_parent(path)) {
+        memset(st, 0, sizeof(*st));
+        st->st_mode = S_IFDIR | 0555;
+        st->st_nlink = 1;
+        return 0;
+    }
     return tree_stat(path, st);
 }
 
@@ -287,6 +358,14 @@ static int saf_open(const char *path, int flags) {
             return -1;
         }
         return fd_dup(fd);
+    }
+    int pfd = pre_lookup(path);
+    if (pfd >= 0 && getpid() != g_pid) {
+        if ((flags & O_ACCMODE) != O_RDONLY || (flags & (O_CREAT | O_TRUNC))) {
+            errno = EACCES;
+            return -1;
+        }
+        return fd_dup(pfd);
     }
     return tree_open(path, flags);
 }
@@ -398,6 +477,20 @@ DIR *__wrap_opendir(const char *path) {
         d->names[0] = strdup(name);
         d->types[0] = DT_REG;
         d->n = 1;
+        return (DIR *) d;
+    }
+    if (getpid() != g_pid && pre_is_parent(path)) {
+        /* child: list only the pre-opened files in this directory */
+        saf_dir *d = dir_new(pre_n);
+        if (d == NULL) return NULL;
+        for (int i = 0; i < pre_n; i++) {
+            size_t n = pre[i].path ? parent_len(path, pre[i].path) : 0;
+            if (n) {
+                d->names[d->n] = strdup(pre[i].path + n + 1);
+                d->types[d->n] = DT_REG;
+                d->n++;
+            }
+        }
         return (DIR *) d;
     }
     if (!tree_ready()) return NULL;
