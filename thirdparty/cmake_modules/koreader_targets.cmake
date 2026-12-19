@@ -296,7 +296,7 @@ if(MONOLIBTIC)
         if(ANDROID)
             # Scoped-storage shim: route "/saf/<fd>/name" paths to registered SAF descriptors.
             target_link_options(koreader-monolibtic PRIVATE
-                -Wl,--wrap=open,--wrap=open64,--wrap=fopen,--wrap=stat,--wrap=lstat,--wrap=stat64,--wrap=lstat64,--wrap=access,--wrap=opendir,--wrap=readdir,--wrap=closedir)
+                -Wl,--wrap=open,--wrap=open64,--wrap=fopen,--wrap=stat,--wrap=lstat,--wrap=stat64,--wrap=lstat64,--wrap=access,--wrap=opendir,--wrap=readdir,--wrap=closedir,--wrap=mkdir,--wrap=unlink,--wrap=rmdir,--wrap=remove,--wrap=rename)
         endif()
         if(APPLE)
             target_link_options(koreader-monolibtic PRIVATE -Wl,-dead_strip,-dead_strip_dylibs)

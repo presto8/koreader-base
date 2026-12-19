@@ -9,10 +9,11 @@
  *   /saf/.fd/<fd>/<name>      a single document picked with ACTION_OPEN_DOCUMENT; served from
  *                             a dup() of the registered fd (ko_saf_register).
  *   /saf/<Folder>/<rel/path>  inside a persisted ACTION_OPEN_DOCUMENT_TREE grant ("library
- *                             folder"); stat/list/open are delegated to the Java activity over
- *                             JNI (safStat/safList/safOpen). Every open gets its own fd.
+ *                             folder"); stat/list/open/mkdir/unlink/rmdir/rename are delegated
+ *                             to the Java activity over JNI (saf* methods). Every open gets its
+ *                             own fd. Writable when the folder grant includes write access.
  *
- * Read-only. Everything else goes to the real libc functions.
+ * Single documents are read-only. Everything else goes to the real libc functions.
  */
 
 #ifdef __ANDROID__
@@ -127,7 +128,7 @@ static int fd_dup(int fd) {
 
 static JavaVM *g_vm;
 static jobject g_activity;
-static jmethodID m_stat, m_list, m_open;
+static jmethodID m_stat, m_list, m_open, m_mkdir, m_delete, m_rename;
 static pid_t g_pid;
 
 static JNIEnv *jni_env(int *attached) {
@@ -170,9 +171,13 @@ int ko_saf_init(void *vm, void *activity) {
     jclass c = (*env)->GetObjectClass(env, g_activity);
     m_stat = (*env)->GetMethodID(env, c, "safStat", "(Ljava/lang/String;)Ljava/lang/String;");
     m_list = (*env)->GetMethodID(env, c, "safList", "(Ljava/lang/String;)Ljava/lang/String;");
-    m_open = (*env)->GetMethodID(env, c, "safOpen", "(Ljava/lang/String;)I");
+    m_open = (*env)->GetMethodID(env, c, "safOpen", "(Ljava/lang/String;I)I");
+    m_mkdir = (*env)->GetMethodID(env, c, "safMkdir", "(Ljava/lang/String;)I");
+    m_delete = (*env)->GetMethodID(env, c, "safDelete", "(Ljava/lang/String;Z)I");
+    m_rename = (*env)->GetMethodID(env, c, "safRename", "(Ljava/lang/String;Ljava/lang/String;)I");
     (*env)->DeleteLocalRef(env, c);
-    int ok = m_stat && m_list && m_open && !(*env)->ExceptionCheck(env);
+    int ok = m_stat && m_list && m_open && m_mkdir && m_delete && m_rename
+        && !(*env)->ExceptionCheck(env);
     if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
     if (!ok) { g_activity = NULL; }
     jni_done(attached);
@@ -207,35 +212,55 @@ static char *j_str(jmethodID m, const char *path) {
     return ret;
 }
 
-static int j_int(jmethodID m, const char *path) {
+/* Calls an int-returning Java method; kind selects the signature:
+ *   'I' (String, int)   'Z' (String, boolean)   'S' (String, String)   '-' (String)
+ * Java returns >= 0 on success or a negative errno. */
+static int j_int(jmethodID m, char kind, const char *path, int arg, const char *path2) {
     int attached;
     JNIEnv *env = jni_env(&attached);
-    if (env == NULL) return -1;
-    int ret = -1;
+    if (env == NULL) return -EIO;
+    int ret = -EIO;
     jstring jp = (*env)->NewStringUTF(env, path);
-    if (jp != NULL) {
-        ret = (*env)->CallIntMethod(env, g_activity, m, jp);
+    jstring jp2 = (kind == 'S') ? (*env)->NewStringUTF(env, path2) : NULL;
+    if (jp != NULL && (kind != 'S' || jp2 != NULL)) {
+        switch (kind) {
+        case 'I': ret = (*env)->CallIntMethod(env, g_activity, m, jp, (jint) arg); break;
+        case 'Z': ret = (*env)->CallIntMethod(env, g_activity, m, jp, (jboolean) (arg != 0)); break;
+        case 'S': ret = (*env)->CallIntMethod(env, g_activity, m, jp, jp2); break;
+        default:  ret = (*env)->CallIntMethod(env, g_activity, m, jp); break;
+        }
         if ((*env)->ExceptionCheck(env)) {
             (*env)->ExceptionClear(env);
-            ret = -1;
+            ret = -EIO;
         }
-        (*env)->DeleteLocalRef(env, jp);
     }
+    if (jp2 != NULL) (*env)->DeleteLocalRef(env, jp2);
+    if (jp != NULL) (*env)->DeleteLocalRef(env, jp);
     jni_done(attached);
     return ret;
 }
 
-/* safStat result "d|size|mtime" or "f|size|mtime" -> struct stat */
+/* errno-style wrapper: negative Java result -> errno + -1 */
+static int j_ret(int r) {
+    if (r < 0) { errno = -r; return -1; }
+    return r;
+}
+
+/* safStat result "d|size|mtime|w" or "f|size|mtime|r" -> struct stat (w: writable) */
 static int tree_stat(const char *path, struct stat *st) {
     if (!tree_ready()) return -1;
     char *s = j_str(m_stat, path);
     if (s == NULL) { errno = ENOENT; return -1; }
     char type = s[0];
     long long size = 0, mtime = 0;
-    sscanf(s + 1, "|%lld|%lld", &size, &mtime);
+    char w = 'r';
+    sscanf(s + 1, "|%lld|%lld|%c", &size, &mtime, &w);
     free(s);
     memset(st, 0, sizeof(*st));
-    st->st_mode = (type == 'd') ? (S_IFDIR | 0555) : (S_IFREG | 0444);
+    if (type == 'd')
+        st->st_mode = S_IFDIR | ((w == 'w') ? 0755 : 0555);
+    else
+        st->st_mode = S_IFREG | ((w == 'w') ? 0644 : 0444);
     st->st_nlink = 1;
     st->st_size = size;
     st->st_blksize = 4096;
@@ -246,15 +271,31 @@ static int tree_stat(const char *path, struct stat *st) {
 
 static int tree_open(const char *path, int flags) {
     if (!tree_ready()) return -1;
-    if ((flags & O_ACCMODE) != O_RDONLY || (flags & (O_CREAT | O_TRUNC))) {
-        errno = EACCES;
-        return -1;
-    }
-    int fd = j_int(m_open, path);
-    if (fd < 0) { errno = ENOENT; return -1; }
+    int fd = j_ret(j_int(m_open, 'I', path,
+                         flags & (O_ACCMODE | O_CREAT | O_EXCL | O_TRUNC), NULL));
+    if (fd < 0) return -1;
     if (flags & O_CLOEXEC)
         fcntl(fd, F_SETFD, FD_CLOEXEC);
+    if (flags & O_APPEND) {
+        int fl = fcntl(fd, F_GETFL);
+        if (fl >= 0) fcntl(fd, F_SETFL, fl | O_APPEND);
+    }
     return fd;
+}
+
+static int tree_mkdir(const char *path) {
+    if (!tree_ready()) return -1;
+    return j_ret(j_int(m_mkdir, '-', path, 0, NULL));
+}
+
+static int tree_delete(const char *path, int dir) {
+    if (!tree_ready()) return -1;
+    return j_ret(j_int(m_delete, 'Z', path, dir, NULL));
+}
+
+static int tree_rename(const char *from, const char *to) {
+    if (!tree_ready()) return -1;
+    return j_ret(j_int(m_rename, 'S', from, 0, to));
 }
 
 /* ------------------------------------------------------------------------------------------ */
@@ -370,11 +411,39 @@ static int saf_open(const char *path, int flags) {
     return tree_open(path, flags);
 }
 
-/* Exported for the Lua io.open() override (Lua's io library lives in libluajit, unwrapped). */
+/* Exported for the Lua io/os overrides (Lua's io and os libraries live in libluajit, unwrapped). */
 __attribute__((visibility("default")))
 int ko_saf_open(const char *path) {
     if (classify(path) == P_NONE) { errno = EINVAL; return -1; }
     return saf_open(path, O_RDONLY | O_CLOEXEC);
+}
+
+__attribute__((visibility("default")))
+int ko_saf_open_flags(const char *path, int flags) {
+    if (classify(path) == P_NONE) { errno = EINVAL; return -1; }
+    return saf_open(path, flags | O_CLOEXEC);
+}
+
+static int saf_mkdir(const char *path);
+static int saf_remove(const char *path, int mode);
+static int saf_rename(const char *from, const char *to);
+
+/* mode: 0 = unlink, 1 = rmdir, 2 = remove (either) */
+__attribute__((visibility("default")))
+int ko_saf_remove(const char *path, int mode) {
+    if (classify(path) == P_NONE) { errno = EINVAL; return -1; }
+    return saf_remove(path, mode);
+}
+
+__attribute__((visibility("default")))
+int ko_saf_rename(const char *from, const char *to) {
+    return saf_rename(from, to);
+}
+
+__attribute__((visibility("default")))
+int ko_saf_mkdir(const char *path) {
+    if (classify(path) == P_NONE) { errno = EINVAL; return -1; }
+    return saf_mkdir(path);
 }
 
 int __real_open(const char *path, int flags, ...);
@@ -405,15 +474,34 @@ int __wrap_open64(const char *path, int flags, ...) {
     return saf_open(path, flags);
 }
 
+/* fopen(3) mode string -> open(2) flags, or -1 */
+static int fopen_flags(const char *mode) {
+    int plus = strchr(mode, '+') != NULL;
+    switch (mode[0]) {
+    case 'r': return plus ? O_RDWR : O_RDONLY;
+    case 'w': return (plus ? O_RDWR : O_WRONLY) | O_CREAT | O_TRUNC;
+    case 'a': return (plus ? O_RDWR : O_WRONLY) | O_CREAT | O_APPEND;
+    default:  return -1;
+    }
+}
+
 FILE *__real_fopen(const char *path, const char *mode);
 FILE *__wrap_fopen(const char *path, const char *mode) {
     if (classify(path) == P_NONE)
         return __real_fopen(path, mode);
-    if (strpbrk(mode, "wa+") != NULL) { errno = EACCES; return NULL; }
-    int fd = saf_open(path, O_RDONLY | O_CLOEXEC);
+    int flags = fopen_flags(mode);
+    if (flags < 0) { errno = EINVAL; return NULL; }
+    if (strchr(mode, 'x')) flags |= O_EXCL;
+    int fd = saf_open(path, flags | O_CLOEXEC);
     if (fd < 0)
         return NULL;
-    FILE *f = fdopen(fd, "rb");
+    /* fdopen doesn't accept 'x'; the rest of the mode is fine */
+    char m[8];
+    size_t j = 0;
+    for (size_t i = 0; mode[i] && j < sizeof(m) - 1; i++)
+        if (mode[i] != 'x' && mode[i] != 'e') m[j++] = mode[i];
+    m[j] = '\0';
+    FILE *f = fdopen(fd, m);
     if (f == NULL)
         close(fd);
     return f;
@@ -439,8 +527,68 @@ int __wrap_access(const char *path, int mode) {
         return __real_access(path, mode);
     struct stat st;
     if (saf_stat(path, &st) != 0) return -1;
-    if (mode & W_OK) { errno = EACCES; return -1; }
+    if ((mode & W_OK) && !(st.st_mode & S_IWUSR)) { errno = EACCES; return -1; }
     return 0;
+}
+
+/* ------------------------------------------------------------------------------------------ */
+/* Mutations (library folders only; single documents and forked children are read-only)     */
+
+static int saf_mkdir(const char *path) {
+    if (classify(path) != P_TREE || getpid() != g_pid) { errno = EACCES; return -1; }
+    return tree_mkdir(path);
+}
+
+static int saf_remove(const char *path, int mode) {
+    if (classify(path) != P_TREE || getpid() != g_pid) { errno = EACCES; return -1; }
+    if (mode == 2) {
+        struct stat st;
+        if (tree_stat(path, &st) != 0) return -1;
+        mode = S_ISDIR(st.st_mode) ? 1 : 0;
+    }
+    return tree_delete(path, mode);
+}
+
+static int saf_rename(const char *from, const char *to) {
+    int a = classify(from), b = classify(to);
+    if (a != b) { errno = EXDEV; return -1; }
+    if (a != P_TREE || getpid() != g_pid) { errno = EACCES; return -1; }
+    return tree_rename(from, to);
+}
+
+int __real_mkdir(const char *path, mode_t mode);
+int __wrap_mkdir(const char *path, mode_t mode) {
+    if (classify(path) == P_NONE)
+        return __real_mkdir(path, mode);
+    return saf_mkdir(path);
+}
+
+int __real_unlink(const char *path);
+int __wrap_unlink(const char *path) {
+    if (classify(path) == P_NONE)
+        return __real_unlink(path);
+    return saf_remove(path, 0);
+}
+
+int __real_rmdir(const char *path);
+int __wrap_rmdir(const char *path) {
+    if (classify(path) == P_NONE)
+        return __real_rmdir(path);
+    return saf_remove(path, 1);
+}
+
+int __real_remove(const char *path);
+int __wrap_remove(const char *path) {
+    if (classify(path) == P_NONE)
+        return __real_remove(path);
+    return saf_remove(path, 2);
+}
+
+int __real_rename(const char *from, const char *to);
+int __wrap_rename(const char *from, const char *to) {
+    if (classify(from) == P_NONE && classify(to) == P_NONE)
+        return __real_rename(from, to);
+    return saf_rename(from, to);
 }
 
 /* ------------------------------------------------------------------------------------------ */
